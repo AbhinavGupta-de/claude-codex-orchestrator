@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ORCH_SCRIPTS="$HOME/.claude/skills/orchestrator/scripts"
+LOG_BASE="$HOME/.claude/codex-orchestrator/logs"
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage:
+  codex-worker <role> --cwd DIR --name SLUG [--headless] [--prompt-file FILE] [-- TASK TEXT]
+  codex-worker --close "WORKSPACE_REF SURFACE_REF"
+
+Roles: researcher, architect, worker, tester, reviewer (or any custom name)
+USAGE
+}
+
+# --close mode: close a worker tab
+if [[ "${1:-}" == "--close" ]]; then
+  ref="${2:?--close requires a target ref, e.g. \"workspace:1 surface:5\"}"
+  workspace="$(printf '%s' "$ref" | awk '{print $1}')"
+  surface="$(printf '%s' "$ref" | awk '{print $2}')"
+  cmux close-surface --workspace "$workspace" --surface "$surface"
+  exit 0
+fi
+
+if [[ $# -eq 0 || "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  usage; exit 0
+fi
+
+role="$1"; shift
+
+cwd=""
+name=""
+headless=0
+prompt_file=""
+task_text=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --cwd)         cwd="${2:?--cwd requires a directory}"; shift 2 ;;
+    --name)        name="${2:?--name requires a slug}"; shift 2 ;;
+    --headless)    headless=1; shift ;;
+    --prompt-file) prompt_file="${2:?--prompt-file requires a file path}"; shift 2 ;;
+    --)            shift; task_text="$*"; break ;;
+    -h|--help)     usage; exit 0 ;;
+    *)             printf 'codex-worker: unknown argument: %s\n' "$1" >&2; usage; exit 64 ;;
+  esac
+done
+
+if [[ -z "$cwd" || -z "$name" ]]; then
+  printf 'codex-worker: --cwd and --name are required\n' >&2; usage; exit 64
+fi
+if [[ -z "$task_text" && -z "$prompt_file" ]]; then
+  printf 'codex-worker: provide task text via (-- TEXT) or --prompt-file FILE\n' >&2; usage; exit 64
+fi
+if [[ -n "$task_text" && -n "$prompt_file" ]]; then
+  printf 'codex-worker: use only one of -- TEXT or --prompt-file\n' >&2; exit 64
+fi
+
+abs_cwd="$(cd "$cwd" && pwd)"
+timestamp="$(date +%Y%m%d-%H%M%S)"
+run_dir="$LOG_BASE/${timestamp}-${name}"
+mkdir -p "$run_dir"
+
+# Write task.md
+task_md="$run_dir/task.md"
+if [[ -n "$prompt_file" ]]; then
+  cp "$prompt_file" "$task_md"
+else
+  cat > "$task_md" <<EOF
+You are Codex worker role: $role.
+Working directory: $abs_cwd
+
+Task:
+$task_text
+
+Before acting, read .codex-orchestration/track.md if it exists in $abs_cwd.
+Report: commands run, files changed, evidence of correctness, open risks.
+EOF
+fi
+
+# Detect cmux: CMUX_WORKSPACE_ID is the authoritative in-cmux signal.
+# Do NOT check CMUX_WORKSPACE or CMUX — those vars do not exist.
+in_cmux=0
+if [[ -n "${CMUX_WORKSPACE_ID:-}" ]]; then
+  in_cmux=1
+elif cmux current-workspace >/dev/null 2>&1; then
+  in_cmux=1
+fi
+
+# ── HEADLESS MODE ─────────────────────────────────────────────────────────────
+if [[ "$headless" -eq 1 || "$in_cmux" -eq 0 ]]; then
+  printf 'headless' > "$run_dir/status"
+  output_log="$run_dir/output.log"
+  last_msg="$run_dir/last-message.md"
+
+  (
+    codex --profile cx --search exec --dangerously-bypass-approvals-and-sandbox \
+      -C "$abs_cwd" -o "$last_msg" - < "$task_md" > "$output_log" 2>&1
+    printf '%d' "$?" > "$run_dir/status"
+  ) &
+  worker_pid=$!
+  printf '%d' "$worker_pid" > "$run_dir/session_id"
+
+  printf 'run_dir=%s\n' "$run_dir"
+  printf 'mode=headless\n'
+  printf 'pid=%d\n' "$worker_pid"
+  printf 'await_command=until grep -qE "^[0-9]+$" %q/status 2>/dev/null; do sleep 5; done\n' "$run_dir"
+  printf 'read_command=cat %q\n' "$last_msg"
+  printf 'close_command=kill %d 2>/dev/null; true\n' "$worker_pid"
+  exit 0
+fi
+
+# ── TAB MODE ──────────────────────────────────────────────────────────────────
+workspace_ref="${CMUX_WORKSPACE_ID:-$(cmux current-workspace 2>/dev/null || echo '')}"
+if [[ -z "$workspace_ref" ]]; then
+  printf 'codex-worker: cannot determine cmux workspace\n' >&2; exit 1
+fi
+
+target_ref="$("$ORCH_SCRIPTS/orch-spawn.sh" "$workspace_ref")"
+if [[ -z "$target_ref" ]]; then
+  printf 'codex-worker: orch-spawn failed\n' >&2; exit 1
+fi
+printf '%s' "$target_ref" > "$run_dir/target_ref"
+printf 'running' > "$run_dir/status"
+
+ws_ref="$(printf '%s' "$target_ref" | awk '{print $1}')"
+surface_ref="$(printf '%s' "$target_ref" | awk '{print $2}')"
+
+# Rename tab and start Codex in the new surface
+cmux rename-tab --workspace "$ws_ref" --surface "$surface_ref" "cw:${role}:${name}"
+cmux send --workspace "$ws_ref" --surface "$surface_ref" \
+  "cmux codex-teams --profile cx --search --dangerously-bypass-approvals-and-sandbox -C '${abs_cwd}' --no-alt-screen\n"
+
+# Wait for Codex's input prompt (up to ~45s, heuristic)
+ready=0
+for _i in $(seq 1 18); do
+  sleep 2.5
+  screen="$(cmux read-screen --workspace "$ws_ref" --surface "$surface_ref" --lines 25 2>/dev/null || true)"
+  if printf '%s' "$screen" | grep -qE '(›|/model to change|Use /skills)' 2>/dev/null; then
+    ready=1; break
+  fi
+done
+if [[ "$ready" -eq 0 ]]; then
+  printf 'codex-worker: readiness heuristic timed out — sending task anyway\n' >&2
+fi
+sleep 1.2  # let Codex finish rendering the input box before typing
+
+# Send text first, then submit with a separate \r
+cmux send --workspace "$ws_ref" --surface "$surface_ref" \
+  -- "Read ${task_md} in full and do exactly what it says."
+sleep 0.4
+cmux send --workspace "$ws_ref" --surface "$surface_ref" "\r"
+
+printf 'run_dir=%s\n' "$run_dir"
+printf 'target_ref=%s\n' "$target_ref"
+printf 'mode=tab\n'
+printf 'await_command=%s "%s" 900 5\n' "$ORCH_SCRIPTS/orch-await.sh" "$target_ref"
+printf 'read_command=cmux read-screen --workspace %s --surface %s --scrollback --lines 400\n' \
+  "$ws_ref" "$surface_ref"
+printf 'close_command=codex-worker --close "%s"\n' "$target_ref"
