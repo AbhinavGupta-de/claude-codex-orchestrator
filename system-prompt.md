@@ -173,8 +173,11 @@ If reviewer says **changes-required**:
 
 ---
 
-## cmux Environment Rules (Codex workers only)
+## tmux Environment Rules (Codex workers only)
 
-- `CMUX_WORKSPACE_ID` (bare UUID) is the in-cmux signal. `codex-worker` reads it automatically.
-- Never check `CMUX_WORKSPACE` or `CMUX` — they don't exist, always empty → false headless run.
-- Screen reads are heuristic — inspect the visible tab before treating `needs_input` as a blocker.
+- Codex workers are **non-interactive** (`codex exec`). Completion = the worker's exit
+  code in `<run_dir>/status`. Poll it with the printed `await_command`; don't screen-scrape.
+- Inside tmux, each worker is its own window named `cw:<role>:<name>` — `tmux attach` to watch live.
+- Outside tmux, workers run headless in the background (same files, no window).
+- `read_command` prints the worker's final message (`last-message.md`); full transcript is `output.log` in the run dir.
+- Codex workers run with `--dangerously-bypass-approvals-and-sandbox` (this box's bwrap sandbox is blocked) — they edit files directly. Scope each task tightly.

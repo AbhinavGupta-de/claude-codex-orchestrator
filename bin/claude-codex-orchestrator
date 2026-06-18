@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# claude-codex-orchestrator -- launch Claude as a Codex-first orchestrator in cmux
-# Invoked via the `cw` alias.
-#
-# Optional: set CMUX_CUSTOM_CLAUDE_PATH to a custom Claude launcher before running.
-# e.g. export CMUX_CUSTOM_CLAUDE_PATH="$HOME/.local/bin/my-claude-hook"
+# claude-codex-orchestrator (Linux) -- launch Claude as a Codex-first orchestrator.
+# Invoked via the `cw` alias. Run it inside a tmux session so it survives SSH drops
+# (e.g. `tmux new -s soundly` then `cw`); codex-worker spawns workers as tmux windows.
 
 system_prompt="$HOME/.claude/codex-orchestrator/system-prompt.md"
 if [[ ! -f "$system_prompt" ]]; then
@@ -12,16 +10,11 @@ if [[ ! -f "$system_prompt" ]]; then
   exit 1
 fi
 
-exec_args=(
-  cmux claude-teams
-  --effort max
-  --dangerously-skip-permissions
-  --permission-mode bypassPermissions
-  --append-system-prompt "$(cat "$system_prompt")"
-)
-
-if [[ -n "${CMUX_CUSTOM_CLAUDE_PATH:-}" ]]; then
-  exec env CMUX_CUSTOM_CLAUDE_PATH="$CMUX_CUSTOM_CLAUDE_PATH" "${exec_args[@]}" "$@"
-else
-  exec "${exec_args[@]}" "$@"
+if [[ -z "${TMUX:-}" ]]; then
+  printf '⚠  not inside tmux — run `tmux new -s soundly` first so this survives SSH drops.\n' >&2
 fi
+
+exec claude \
+  --dangerously-skip-permissions \
+  --append-system-prompt "$(cat "$system_prompt")" \
+  "$@"

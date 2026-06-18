@@ -1,40 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# codex-worker (Linux) -- spawn a Codex (gpt-5.x) worker.
+#   Inside tmux: opens a named window running `codex exec`; output streams live + logs to file.
+#   No tmux:    runs headless in the background.
+# Either way the worker is non-interactive (codex exec) and completion is the
+# process exit code written to <run_dir>/status -- NO screen-scraping.
+#
+# codex exec runs with --dangerously-bypass-approvals-and-sandbox: it edits files
+# directly and skips bwrap (this box's unprivileged-userns sandbox is blocked).
 
-ORCH_SCRIPTS="$HOME/.claude/skills/orchestrator/scripts"
 LOG_BASE="$HOME/.claude/codex-orchestrator/logs"
 
 usage() {
   cat >&2 <<'USAGE'
 Usage:
   codex-worker <role> --cwd DIR --name SLUG [--headless] [--prompt-file FILE] [-- TASK TEXT]
-  codex-worker --close "WORKSPACE_REF SURFACE_REF"
+  codex-worker --close "window:<id>"   # tmux window ref, or a bare PID for headless
 
 Roles: researcher, architect, worker, tester, reviewer (or any custom name)
 USAGE
 }
 
-# --close mode: close a worker tab
+# --close: kill a tmux window (window:<id>) or a headless pid
 if [[ "${1:-}" == "--close" ]]; then
-  ref="${2:?--close requires a target ref, e.g. \"workspace:1 surface:5\"}"
-  workspace="$(printf '%s' "$ref" | awk '{print $1}')"
-  surface="$(printf '%s' "$ref" | awk '{print $2}')"
-  cmux close-surface --workspace "$workspace" --surface "$surface"
+  ref="${2:?--close requires a target ref (window:<id> or a PID)}"
+  if [[ "$ref" == window:* ]]; then
+    tmux kill-window -t "${ref#window:}" 2>/dev/null || true
+  else
+    kill "$ref" 2>/dev/null || true
+  fi
   exit 0
 fi
 
-if [[ $# -eq 0 || "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-  usage; exit 0
-fi
+if [[ $# -eq 0 || "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then usage; exit 0; fi
 
 role="$1"; shift
-
-cwd=""
-name=""
-headless=0
-prompt_file=""
-task_text=""
-
+cwd="" name="" headless=0 prompt_file="" task_text=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --cwd)         cwd="${2:?--cwd requires a directory}"; shift 2 ;;
@@ -47,23 +48,18 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$cwd" || -z "$name" ]]; then
-  printf 'codex-worker: --cwd and --name are required\n' >&2; usage; exit 64
-fi
-if [[ -z "$task_text" && -z "$prompt_file" ]]; then
-  printf 'codex-worker: provide task text via (-- TEXT) or --prompt-file FILE\n' >&2; usage; exit 64
-fi
-if [[ -n "$task_text" && -n "$prompt_file" ]]; then
-  printf 'codex-worker: use only one of -- TEXT or --prompt-file\n' >&2; exit 64
-fi
+[[ -z "$cwd" || -z "$name" ]] && { printf 'codex-worker: --cwd and --name are required\n' >&2; usage; exit 64; }
+[[ -z "$task_text" && -z "$prompt_file" ]] && { printf 'codex-worker: provide -- TEXT or --prompt-file FILE\n' >&2; usage; exit 64; }
+[[ -n "$task_text" && -n "$prompt_file" ]] && { printf 'codex-worker: use only one of -- TEXT or --prompt-file\n' >&2; exit 64; }
 
 abs_cwd="$(cd "$cwd" && pwd)"
-timestamp="$(date +%Y%m%d-%H%M%S)"
-run_dir="$LOG_BASE/${timestamp}-${name}"
+run_dir="$LOG_BASE/$(date +%Y%m%d-%H%M%S)-${name}"
 mkdir -p "$run_dir"
-
-# Write task.md
 task_md="$run_dir/task.md"
+output_log="$run_dir/output.log"
+last_msg="$run_dir/last-message.md"
+status="$run_dir/status"
+
 if [[ -n "$prompt_file" ]]; then
   cp "$prompt_file" "$task_md"
 else
@@ -79,83 +75,41 @@ Report: commands run, files changed, evidence of correctness, open risks.
 EOF
 fi
 
-# Detect cmux: CMUX_WORKSPACE_ID is the authoritative in-cmux signal.
-# Do NOT check CMUX_WORKSPACE or CMUX — those vars do not exist.
-in_cmux=0
-if [[ -n "${CMUX_WORKSPACE_ID:-}" ]]; then
-  in_cmux=1
-elif cmux current-workspace >/dev/null 2>&1; then
-  in_cmux=1
-fi
+# Per-run launcher: keeps tmux quoting trivial and is reused by both modes.
+# PIPESTATUS[0] = codex's exit (not tee's).
+run_sh="$run_dir/run.sh"
+cat > "$run_sh" <<EOF
+#!/usr/bin/env bash
+codex --search exec --dangerously-bypass-approvals-and-sandbox \\
+  -C $(printf '%q' "$abs_cwd") -o $(printf '%q' "$last_msg") - \\
+  < $(printf '%q' "$task_md") 2>&1 | tee $(printf '%q' "$output_log")
+echo "\${PIPESTATUS[0]}" > $(printf '%q' "$status")
+EOF
+chmod +x "$run_sh"
 
-# ── HEADLESS MODE ─────────────────────────────────────────────────────────────
-if [[ "$headless" -eq 1 || "$in_cmux" -eq 0 ]]; then
-  printf 'headless' > "$run_dir/status"
-  output_log="$run_dir/output.log"
-  last_msg="$run_dir/last-message.md"
+await_cmd="until [ -f $(printf '%q' "$status") ]; do sleep 5; done"
+read_cmd="cat $(printf '%q' "$last_msg")"
 
-  (
-    codex --profile cx --search exec --dangerously-bypass-approvals-and-sandbox \
-      -C "$abs_cwd" -o "$last_msg" - < "$task_md" > "$output_log" 2>&1
-    printf '%d' "$?" > "$run_dir/status"
-  ) &
-  worker_pid=$!
-  printf '%d' "$worker_pid" > "$run_dir/session_id"
-
+# ── tmux mode: visible, persistent window ──────────────────────────────────────
+if [[ "$headless" -eq 0 && -n "${TMUX:-}" ]] && command -v tmux >/dev/null 2>&1; then
+  win_id="$(tmux new-window -P -F '#{window_id}' -n "cw:${role}:${name}" "bash $(printf '%q' "$run_sh")")"
+  printf 'window:%s' "$win_id" > "$run_dir/target_ref"
   printf 'run_dir=%s\n' "$run_dir"
-  printf 'mode=headless\n'
-  printf 'pid=%d\n' "$worker_pid"
-  printf 'await_command=until grep -qE "^[0-9]+$" %q/status 2>/dev/null; do sleep 5; done\n' "$run_dir"
-  printf 'read_command=cat %q\n' "$last_msg"
-  printf 'close_command=kill %d 2>/dev/null; true\n' "$worker_pid"
+  printf 'target_ref=window:%s\n' "$win_id"
+  printf 'mode=tmux\n'
+  printf 'await_command=%s\n' "$await_cmd"
+  printf 'read_command=%s\n' "$read_cmd"
+  printf 'close_command=codex-worker --close "window:%s"\n' "$win_id"
   exit 0
 fi
 
-# ── TAB MODE ──────────────────────────────────────────────────────────────────
-workspace_ref="${CMUX_WORKSPACE_ID:-$(cmux current-workspace 2>/dev/null || echo '')}"
-if [[ -z "$workspace_ref" ]]; then
-  printf 'codex-worker: cannot determine cmux workspace\n' >&2; exit 1
-fi
-
-target_ref="$("$ORCH_SCRIPTS/orch-spawn.sh" "$workspace_ref")"
-if [[ -z "$target_ref" ]]; then
-  printf 'codex-worker: orch-spawn failed\n' >&2; exit 1
-fi
-printf '%s' "$target_ref" > "$run_dir/target_ref"
-printf 'running' > "$run_dir/status"
-
-ws_ref="$(printf '%s' "$target_ref" | awk '{print $1}')"
-surface_ref="$(printf '%s' "$target_ref" | awk '{print $2}')"
-
-# Rename tab and start Codex in the new surface
-cmux rename-tab --workspace "$ws_ref" --surface "$surface_ref" "cw:${role}:${name}"
-cmux send --workspace "$ws_ref" --surface "$surface_ref" \
-  "cmux codex-teams --profile cx --search --dangerously-bypass-approvals-and-sandbox -C '${abs_cwd}' --no-alt-screen\n"
-
-# Wait for Codex's input prompt (up to ~45s, heuristic)
-ready=0
-for _i in $(seq 1 18); do
-  sleep 2.5
-  screen="$(cmux read-screen --workspace "$ws_ref" --surface "$surface_ref" --lines 25 2>/dev/null || true)"
-  if printf '%s' "$screen" | grep -qE '(›|/model to change|Use /skills)' 2>/dev/null; then
-    ready=1; break
-  fi
-done
-if [[ "$ready" -eq 0 ]]; then
-  printf 'codex-worker: readiness heuristic timed out — sending task anyway\n' >&2
-fi
-sleep 1.2  # let Codex finish rendering the input box before typing
-
-# Send text first, then submit with a separate \r
-cmux send --workspace "$ws_ref" --surface "$surface_ref" \
-  -- "Read ${task_md} in full and do exactly what it says."
-sleep 0.4
-cmux send --workspace "$ws_ref" --surface "$surface_ref" "\r"
-
+# ── headless mode: background, no tmux ─────────────────────────────────────────
+bash "$run_sh" >/dev/null 2>&1 &
+worker_pid=$!
+printf '%d' "$worker_pid" > "$run_dir/session_id"
 printf 'run_dir=%s\n' "$run_dir"
-printf 'target_ref=%s\n' "$target_ref"
-printf 'mode=tab\n'
-printf 'await_command=%s "%s" 900 5\n' "$ORCH_SCRIPTS/orch-await.sh" "$target_ref"
-printf 'read_command=cmux read-screen --workspace %s --surface %s --scrollback --lines 400\n' \
-  "$ws_ref" "$surface_ref"
-printf 'close_command=codex-worker --close "%s"\n' "$target_ref"
+printf 'mode=headless\n'
+printf 'pid=%d\n' "$worker_pid"
+printf 'await_command=%s\n' "$await_cmd"
+printf 'read_command=%s\n' "$read_cmd"
+printf 'close_command=kill %d 2>/dev/null; true\n' "$worker_pid"
