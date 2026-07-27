@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 ORCH_SCRIPTS="$HOME/.claude/skills/orchestrator/scripts"
 LOG_BASE="$HOME/.claude/codex-orchestrator/logs"
@@ -57,10 +58,18 @@ if [[ -n "$task_text" && -n "$prompt_file" ]]; then
   printf 'codex-worker: use only one of -- TEXT or --prompt-file\n' >&2; exit 64
 fi
 
-abs_cwd="$(cd "$cwd" && pwd)"
+safe_role="$(printf '%s' "$role" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//;s/-$//')"
+safe_name="$(printf '%s' "$name" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//;s/-$//')"
+if [[ -z "$safe_role" || -z "$safe_name" ]]; then
+  printf 'codex-worker: role and name must contain a safe filename character\n' >&2
+  exit 64
+fi
+
+abs_cwd="$(cd "$cwd" && pwd -P)"
 timestamp="$(date +%Y%m%d-%H%M%S)"
-run_dir="$LOG_BASE/${timestamp}-${name}"
-mkdir -p "$run_dir"
+mkdir -p "$LOG_BASE"
+chmod 700 "$LOG_BASE"
+run_dir="$(mktemp -d "$LOG_BASE/${timestamp}-${safe_name}-XXXXXXXX")"
 
 # Write task.md
 task_md="$run_dir/task.md"
@@ -68,7 +77,7 @@ if [[ -n "$prompt_file" ]]; then
   cp "$prompt_file" "$task_md"
 else
   cat > "$task_md" <<EOF
-You are Codex worker role: $role.
+You are Codex worker role: $safe_role.
 Working directory: $abs_cwd
 
 Task:
@@ -95,9 +104,20 @@ if [[ "$headless" -eq 1 || "$in_cmux" -eq 0 ]]; then
   last_msg="$run_dir/last-message.md"
 
   (
-    codex --profile cx --search exec --dangerously-bypass-approvals-and-sandbox \
-      -C "$abs_cwd" -o "$last_msg" - < "$task_md" > "$output_log" 2>&1
-    printf '%d' "$?" > "$run_dir/status"
+    codex_args=(--profile cx --search exec)
+    if [[ "${CODEX_WORKER_UNSAFE:-0}" == "1" ]]; then
+      printf '%s\n' 'WARNING: Codex sandboxing is disabled for this worker.' >&2
+      codex_args+=(--dangerously-bypass-approvals-and-sandbox)
+    else
+      codex_args+=(-s workspace-write)
+    fi
+    if codex "${codex_args[@]}" -C "$abs_cwd" -o "$last_msg" - \
+      < "$task_md" > "$output_log" 2>&1; then
+      worker_rc=0
+    else
+      worker_rc=$?
+    fi
+    printf '%d' "$worker_rc" > "$run_dir/status"
   ) &
   worker_pid=$!
   printf '%d' "$worker_pid" > "$run_dir/session_id"
@@ -128,9 +148,15 @@ ws_ref="$(printf '%s' "$target_ref" | awk '{print $1}')"
 surface_ref="$(printf '%s' "$target_ref" | awk '{print $2}')"
 
 # Rename tab and start Codex in the new surface
-cmux rename-tab --workspace "$ws_ref" --surface "$surface_ref" "cw:${role}:${name}"
-cmux send --workspace "$ws_ref" --surface "$surface_ref" \
-  "cmux codex-teams --profile cx --search --dangerously-bypass-approvals-and-sandbox -C '${abs_cwd}' --no-alt-screen\n"
+cmux rename-tab --workspace "$ws_ref" --surface "$surface_ref" \
+  "cw:${safe_role}:${safe_name}"
+printf -v quoted_cwd '%q' "$abs_cwd"
+codex_teams_command="cmux codex-teams --profile cx --search -C ${quoted_cwd} --no-alt-screen"
+if [[ "${CODEX_WORKER_UNSAFE:-0}" == "1" ]]; then
+  printf '%s\n' 'WARNING: Codex sandboxing is disabled for this worker.' >&2
+  codex_teams_command+=" --dangerously-bypass-approvals-and-sandbox"
+fi
+cmux send --workspace "$ws_ref" --surface "$surface_ref" "${codex_teams_command}\n"
 
 # Wait for Codex's input prompt (up to ~45s, heuristic)
 ready=0

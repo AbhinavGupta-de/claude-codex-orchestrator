@@ -15,10 +15,16 @@ fi
 exec_args=(
   cmux claude-teams
   --effort max
-  --dangerously-skip-permissions
-  --permission-mode bypassPermissions
   --append-system-prompt "$(cat "$system_prompt")"
 )
+
+if [[ "${CLAUDE_ORCHESTRATOR_UNSAFE:-0}" == "1" ]]; then
+  printf '%s\n' 'WARNING: permission checks are disabled for this session.' >&2
+  exec_args+=(
+    --dangerously-skip-permissions
+    --permission-mode bypassPermissions
+  )
+fi
 
 if [[ -n "${CMUX_CUSTOM_CLAUDE_PATH:-}" ]]; then
   exec env CMUX_CUSTOM_CLAUDE_PATH="$CMUX_CUSTOM_CLAUDE_PATH" "${exec_args[@]}" "$@"

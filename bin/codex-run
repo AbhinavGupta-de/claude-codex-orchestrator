@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+# codex-run — resumable, non-interactive Codex worker for Claude orchestration.
+set -euo pipefail
+umask 077
+VERSION="0.2.0"
+
+die() {
+  printf 'codex-run: %s\n' "$*" >&2
+  exit 2
+}
+
+resolve_codex() {
+  if [[ -n "${CODEX_BIN:-}" ]]; then
+    if [[ -x "$CODEX_BIN" ]]; then
+      printf '%s\n' "$CODEX_BIN"
+      return
+    fi
+    command -v "$CODEX_BIN" 2>/dev/null ||
+      die "CODEX_BIN is not executable or on PATH: $CODEX_BIN"
+    return
+  fi
+
+  command -v codex 2>/dev/null || die "codex not found on PATH; install Codex CLI or set CODEX_BIN"
+}
+
+task_input() {
+  if [[ "$1" == "-" ]]; then
+    cat
+  else
+    printf '%s' "$1"
+  fi
+}
+
+thread_of() {
+  local run="$1"
+  local event_file
+  local thread_id
+  shopt -s nullglob
+  for event_file in "$run"/events*.jsonl; do
+    thread_id="$(
+      sed -n 's/.*"thread_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+        "$event_file" | head -1
+    )"
+    if [[ -n "$thread_id" ]]; then
+      printf '%s\n' "$thread_id"
+      shopt -u nullglob
+      return
+    fi
+  done
+  shopt -u nullglob
+}
+
+new_run_dir() {
+  local prefix="$1"
+  mkdir -p "$RUNS_DIR"
+  chmod 700 "$RUNS_DIR" || die "cannot protect run directory: $RUNS_DIR"
+  mktemp -d "${RUNS_DIR%/}/${prefix}-XXXXXXXX"
+}
+
+canonical_dir() {
+  (cd "$1" && pwd -P)
+}
+
+validate_workspace() {
+  local cwd="$1"
+  local allow_non_repo="$2"
+  [[ -d "$cwd" ]] || die "working directory does not exist: $cwd"
+  if [[ "$allow_non_repo" -ne 1 ]] &&
+     ! git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    die "working directory is not a Git repository; use --allow-non-repo to opt in: $cwd"
+  fi
+}
+
+usage() {
+  cat >&2 <<'EOF'
+codex-run — resumable Codex worker
+
+  codex-run start  [-C <cwd>] [-s <sandbox>] [--allow-non-repo] "<task>"|-
+  codex-run resume [-C <cwd>] [-s <sandbox>] [--allow-non-repo] <run_dir|thread_id> "<prompt>"|-
+  codex-run read   [--events] <run_dir>
+  codex-run version
+
+Run data defaults to $XDG_STATE_HOME/codex-run/runs, or
+$HOME/.local/state/codex-run/runs when XDG_STATE_HOME is unset. Files are
+owner-only. Override the location with CODEX_RUNS_DIR.
+EOF
+  exit 2
+}
+
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+RUNS_DIR="${CODEX_RUNS_DIR:-$STATE_HOME/codex-run/runs}"
+SANDBOX="${CODEX_SANDBOX:-workspace-write}"
+
+command="${1:-}"
+[[ -n "$command" ]] || usage
+shift
+
+case "$command" in
+  start)
+    cwd="$PWD"
+    allow_non_repo=0
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -C)
+          [[ $# -ge 2 ]] || die "-C requires a directory"
+          cwd="$2"
+          shift 2
+          ;;
+        -s)
+          [[ $# -ge 2 ]] || die "-s requires a sandbox mode"
+          SANDBOX="$2"
+          shift 2
+          ;;
+        --allow-non-repo)
+          allow_non_repo=1
+          shift
+          ;;
+        --)
+          shift
+          break
+          ;;
+        -)
+          break
+          ;;
+        -*)
+          die "unknown flag $1"
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
+
+    [[ $# -eq 1 ]] || usage
+    validate_workspace "$cwd" "$allow_non_repo"
+    cwd="$(canonical_dir "$cwd")"
+    CODEX="$(resolve_codex)"
+    task="$(task_input "$1")"
+    run="$(new_run_dir "run-$(date +%Y%m%d-%H%M%S)-$$")"
+    printf '%s' "$task" > "$run/task.md"
+    printf '%s\n' "$cwd" > "$run/cwd"
+    [[ "$allow_non_repo" -eq 1 ]] && printf '1\n' > "$run/allow-non-repo"
+    printf 'running\n' > "$run/status"
+    printf 'RUN_DIR=%s\n' "$run"
+
+    exec_args=(exec --json -C "$cwd" -s "$SANDBOX")
+    [[ "$allow_non_repo" -eq 1 ]] &&
+      exec_args+=(--skip-git-repo-check)
+    if printf '%s' "$task" |
+      "$CODEX" "${exec_args[@]}" \
+        -o "$run/last.md" - > "$run/events.jsonl" 2> "$run/progress.log"; then
+      rc=0
+    else
+      rc=$?
+    fi
+    printf '%s\n' "$rc" > "$run/status"
+    printf 'EXIT=%s THREAD=%s RUN_DIR=%s\n' "$rc" "$(thread_of "$run")" "$run"
+    exit "$rc"
+    ;;
+
+  resume)
+    cwd_override=""
+    allow_non_repo=0
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -C)
+          [[ $# -ge 2 ]] || die "-C requires a directory"
+          cwd_override="$2"
+          shift 2
+          ;;
+        -s)
+          [[ $# -ge 2 ]] || die "-s requires a sandbox mode"
+          SANDBOX="$2"
+          shift 2
+          ;;
+        --allow-non-repo)
+          allow_non_repo=1
+          shift
+          ;;
+        --)
+          shift
+          break
+          ;;
+        -*)
+          die "unknown flag $1"
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
+    [[ $# -eq 2 ]] || usage
+    CODEX="$(resolve_codex)"
+    target="$1"
+    prompt="$(task_input "$2")"
+
+    if [[ -d "$target" ]]; then
+      run="$target"
+      thread_id="$(thread_of "$run")"
+      [[ -f "$run/cwd" ]] || die "run directory has no saved working directory: $run"
+      cwd="${cwd_override:-$(cat "$run/cwd")}"
+      [[ -f "$run/allow-non-repo" ]] && allow_non_repo=1
+    else
+      thread_id="$target"
+      [[ -n "$cwd_override" ]] ||
+        die "resume by thread_id requires -C <cwd>"
+      cwd="$cwd_override"
+      run="$(new_run_dir "resume-$(date +%Y%m%d-%H%M%S)-$$")"
+    fi
+    [[ -n "$thread_id" ]] || die "no thread_id found"
+    validate_workspace "$cwd" "$allow_non_repo"
+    cwd="$(canonical_dir "$cwd")"
+    printf '%s\n' "$cwd" > "$run/cwd"
+    [[ "$allow_non_repo" -eq 1 ]] && printf '1\n' > "$run/allow-non-repo"
+
+    index=1
+    [[ -f "$run/events.jsonl" ]] && index=2
+    shopt -s nullglob
+    for event_file in "$run"/events-[0-9]*.jsonl; do
+      filename="${event_file##*/}"
+      event_index="${filename#events-}"
+      event_index="${event_index%.jsonl}"
+      if [[ "$event_index" =~ ^[0-9]+$ &&
+            "$event_index" -ge "$index" ]]; then
+        index=$((event_index + 1))
+      fi
+    done
+    shopt -u nullglob
+    printf '%s' "$prompt" > "$run/task-$index.md"
+    printf 'running\n' > "$run/status"
+    printf 'RUN_DIR=%s THREAD=%s\n' "$run" "$thread_id"
+
+    if printf '%s' "$prompt" |
+      (
+        cd "$cwd" || exit 2
+        "$CODEX" exec resume "$thread_id" --json \
+          -c "sandbox_mode=\"$SANDBOX\"" -o "$run/last-$index.md" -
+      ) > "$run/events-$index.jsonl" 2> "$run/progress-$index.log"; then
+      rc=0
+    else
+      rc=$?
+    fi
+    printf '%s\n' "$rc" > "$run/status"
+    printf 'EXIT=%s RUN_DIR=%s\n' "$rc" "$run"
+    exit "$rc"
+    ;;
+
+  read)
+    show_events=0
+    if [[ "${1:-}" == "--events" ]]; then
+      show_events=1
+      shift
+    fi
+    [[ $# -eq 1 && -d "$1" ]] ||
+      die "usage: codex-run read [--events] <run_dir>"
+    run="$1"
+    printf 'STATUS=%s THREAD=%s\n' "$(cat "$run/status" 2>/dev/null)" "$(thread_of "$run")"
+    printf '%s\n' '--- final message(s), oldest turn first ---'
+
+    found=0
+    if [[ -f "$run/last.md" ]]; then
+      printf '· last.md:\n'
+      cat "$run/last.md"
+      printf '\n'
+      found=1
+    fi
+    shopt -s nullglob
+    max_index=0
+    for turn_file in "$run"/last-[0-9]*.md; do
+      filename="${turn_file##*/}"
+      index="${filename#last-}"
+      index="${index%.md}"
+      if [[ "$index" =~ ^[0-9]+$ && "$index" -gt "$max_index" ]]; then
+        max_index="$index"
+      fi
+    done
+    for ((index = 1; index <= max_index; index++)); do
+      [[ -f "$run/last-$index.md" ]] || continue
+      printf '· last-%s.md:\n' "$index"
+      cat "$run/last-$index.md"
+      printf '\n'
+      found=1
+    done
+    shopt -u nullglob
+    [[ "$found" -eq 1 ]] || printf '%s\n' '(none yet)'
+
+    if [[ "$show_events" -eq 1 ]]; then
+      printf '%s\n' '--- raw last events (may contain sensitive data) ---'
+      latest_events="$run/events.jsonl"
+      if [[ "$max_index" -gt 0 && -f "$run/events-$max_index.jsonl" ]]; then
+        latest_events="$run/events-$max_index.jsonl"
+      fi
+      if [[ -f "$latest_events" ]]; then
+        tail -n 12 "$latest_events"
+      fi
+    fi
+    ;;
+
+  version)
+    [[ $# -eq 0 ]] || usage
+    printf 'codex-run %s\n' "$VERSION"
+    ;;
+
+  *)
+    usage
+    ;;
+esac
